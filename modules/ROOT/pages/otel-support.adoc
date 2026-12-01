@@ -712,6 +712,202 @@ If an export fails (including after backpressure retries), that export cycle is 
 
 If the Direct Telemetry Stream exporter is still engaged in a previous metric export cycle when the next interval fires, the new cycle is skipped and a `"Exporter busy. Dropping metrics."` `INFO` log message is triggered. To minimize skipped cycles, keep your collector and backend service reachable with low latency.
 
+[[multiple-exporters]]
+=== Multiple Exporters per Signal
+
+Starting with Mule runtime 4.14.0, Direct Telemetry Stream can export each signal (metrics, traces, and logs) to any number of destinations at the same time. For example, you can send metrics to an internal collector and to a third-party observability platform, each with its own endpoint, credentials, TLS configuration, and filtering. One slow or unavailable destination doesn't stop the others from exporting.
+
+You configure the exporters in the `exporters` array of the existing `meter-exporter.conf`, `tracer-exporter.conf`, and `logging-exporter.conf` files. Exporters are configured at the Mule runtime level. Applications can't register or change exporters.
+
+==== Compatibility and Precedence
+
+Your existing single-exporter configuration keeps working unchanged. You don't need to migrate to upgrade.
+
+* If the `exporters` array isn't present, Mule runtime uses the single-exporter properties described in the previous sections, as in earlier versions.
+* If the `exporters` array is present, Mule runtime reads every element in the array and ignores any single-exporter properties set in the same file, without logging a warning.
+* If the `exporters` array is empty (`exporters: []`), Mule runtime exports no data for that signal. An empty array doesn't fall back to the single-exporter properties.
+
+To migrate, replace the single-exporter block with an `exporters` array that has one element. Give the element a name and move each property under it, keeping the same nested key names (for example `resource.service.name`).
+
+.Single-exporter configuration
+[source,yaml]
+----
+mule:
+  openTelemetry:
+    meter:
+      exporter:
+        enabled: true
+        endpoint: https://otel.example.com:4317
+        interval: 30
+----
+
+.Equivalent configuration with one element in the `exporters` array
+[source,yaml]
+----
+mule:
+  openTelemetry:
+    meter:
+      exporter:
+        enabled: true
+        exporters:
+          - name: primary
+            endpoint: https://otel.example.com:4317
+            interval: 30
+----
+
+NOTE: The `enabled` property directly under `exporter` remains the on/off switch for the signal. Each element can also set `enabled` to turn off a single exporter without removing it.
+
+==== Exporter Names
+
+Each exporter is identified by its `name`, not by its position in the array, so reordering the array doesn't change the behavior of an exporter. The name also identifies the exporter in the `exportersState` troubleshooting output and in the `pipeline.name` attribute of the export queue metrics.
+
+* When the array has two or more exporters, each exporter needs a unique, non-blank `name`. Names are compared ignoring case and surrounding whitespace.
+* A single exporter without a `name` is named `Direct Telemetry Stream`.
+* Names that start with `mule.internal.` are reserved for exporters that MuleSoft ships with the runtime. Mule runtime rejects a customer-configured exporter with a reserved name.
+
+==== Exporter Properties
+
+Each element of the array accepts the properties of the single exporter for that signal, written without the `mule.openTelemetry.<signal>.exporter.` prefix: for example `enabled`, `endpoint`, `type`, `headers`, `timeout`, `compression`, `tls`, and `resource`. The properties below are specific to multiple exporters or have a per-exporter meaning.
+
+Values in the file can use `${...}` placeholders, like the single-exporter configuration. The properties that a placeholder resolves from depend on the deployment model. See <<Direct Telemetry Stream Configuration>> for how to set properties in each deployment model.
+
+[%header%autowidth.spread,cols="a,a,a,a"]
+|===
+| Property | Signals | Default Value | Description
+| `name` | Metrics, traces, logs | `Direct Telemetry Stream` for a single unnamed exporter | Unique name of the exporter. See <<Exporter Names>>.
+| `aggregationTemporality` | Metrics | `CUMULATIVE` | Aggregation temporality of this exporter. Available values: `CUMULATIVE`, `DELTA_PREFERRED`, `LOW_MEMORY`, `FULLY_DELTA`. See <<metrics-temporality>>. An unknown value makes the configuration of that exporter fail.
+| `filteringRules` | Metrics, logs | Not set (the exporter exports everything) | Allow-list of what the exporter exports. See <<Selecting and Enriching Data>>.
+| `enrichmentRules` | Metrics, traces, logs | None | Rules that change the attributes of what the exporter exports. See <<Selecting and Enriching Data>>.
+| `queueSize` | Metrics | 2000 batches | Size of the export queue of this exporter, between 1 and 100000. Mule runtime reads this value at startup.
+| `batch.queueSize` | Traces, logs | 2048 | Size of the export queue of this exporter, in spans or log records.
+| `batch.backPressure.strategy` | Traces, logs | `DROP` for traces, `BLOCK` for logs | What happens when the export queue is full. Available values: `BLOCK` or `DROP` (case-sensitive). See <<Backpressure Strategy>>.
+| `level` | Traces | The tracing level of the application | Tracing level that this exporter exports. Available values: `OVERVIEW`, `MONITORING`, `DEBUG`. See <<Tracing Levels (Direct Telemetry Stream Only)>>.
+| `levelOverrides.locations`, `levelOverrides.components` | Traces | Empty list | Overrides of the tracing level of this exporter for specific flow locations or components. If you set an override without a `level`, the exporter uses `MONITORING`.
+| `sampleRatio` | Traces | Not set (the exporter receives every span that the sampler admits) | Fraction of the spans admitted by the sampler configured for the runtime that this exporter receives. It can only narrow what the exporter receives. A ratio equal to or higher than the ratio of the sampler has no effect, and Mule runtime logs a warning when it reads the configuration. A value of `0.0` exports no spans to this exporter.
+| `level` | Logs | The value of `mule.openTelemetry.logging.exporter.level` (`INFO` by default) | Minimum severity that this exporter exports. This is a log severity, not the tracing level, even though the property has the same name for traces.
+|===
+
+==== Selecting and Enriching Data
+
+Each exporter selects what it exports and can add its own attributes.
+
+* `filteringRules` is an allow-list. Mule runtime exports a metric or log record only if it matches an entry in `filteringRules` or is targeted by the `selectors` of an `enrichmentRules` entry. Patterns are globs where `*` is the only wildcard, and the whole name must match.
+* If `filteringRules` isn't set, the exporter exports everything. If `filteringRules` is set but empty, the exporter exports only the data targeted by `enrichmentRules`. If it has no `enrichmentRules` either, the exporter exports nothing and Mule runtime logs a warning.
+* In metrics, each entry of `filteringRules` lists metric names under `instruments`. In logs, each entry lists logger or instrumentation scope names under `selectors`. An entry without patterns matches everything, so check the key name to avoid allowing more than you intend. Log records without a scope name are never exported when `filteringRules` is set.
+* Traces don't support `filteringRules`. To control which spans an exporter receives, use `level` and `levelOverrides`.
+* `enrichmentRules` change attributes and never drop data on their own. Each entry has `selectors` and any of `attributeAllow`, `attributeDeny`, `rename`, and `extraAttributes`. For each attribute, the first matching rule applies.
+
+.Metrics exporter that exports one metric and changes its attributes
+[source,yaml]
+----
+mule:
+  openTelemetry:
+    meter:
+      exporter:
+        enabled: true
+        exporters:
+          - name: billing
+            endpoint: https://ingest.example.com:4317
+            filteringRules:
+              - instruments:
+                  - "received.events"
+            enrichmentRules:
+              - selectors:
+                  - "received.events"
+                attributeDeny:
+                  - "mule.flow.name"
+                rename:
+                  mule.artifact.id: mule.app.id
+                extraAttributes:
+                  team: payments
+----
+
+Because enrichment can add many attribute values, you are responsible for the cardinality of the attributes that your `extraAttributes` produce. Mule runtime doesn't block a configuration with high cardinality.
+
+==== Resource Attributes per Exporter
+
+For metrics, each exporter can set its own resource attributes under `resource.attributes`. They are added to the resource shared by all exporters. If a key exists in both, the exporter value takes precedence. Shared attributes such as `service.name` are kept.
+
+[source,yaml]
+----
+          - name: monitoring
+            resource:
+              attributes:
+                environment: staging
+----
+
+==== TLS per Exporter
+
+Each exporter has its own `tls` settings, so each destination has its own trust and client certificate. The properties are the same as in <<TLS support (Direct Telemetry Stream Only)>>, written under the `tls` key of the element.
+
+[source,yaml]
+----
+          - name: secure
+            endpoint: https://collector.example.com:4317
+            tls:
+              enabled: true
+              certificatesStrategy: CERTIFICATES_PATH
+              caFileLocation: /opt/certs/ca.pem
+              certFileLocation: /opt/certs/client.pem
+              keyFileLocation: /opt/certs/client.key
+----
+
+==== Failure Isolation and Backpressure
+
+Each exporter has its own bounded in-memory queue, so a slow or unavailable destination doesn't block the others. The queues aren't persisted: when Mule runtime stops, data that's still queued is lost.
+
+When a queue is full, the behavior depends on the signal:
+
+[%header%autowidth.spread,cols="a,a,a"]
+|===
+| Signal | Queue unit | When the queue is full
+| Metrics | Collection batches | Mule runtime drops the newest batch and doesn't block the metrics reader. With a delta temporality, the dropped interval is lost. With the default cumulative temporality, the next successful export carries the accumulated state.
+| Traces | Spans | `DROP` (default) drops the span. `BLOCK` waits for space.
+| Logs | Log records | `BLOCK` (default) waits for space. `DROP` drops the record.
+|===
+
+IMPORTANT: With `BLOCK` for logs, a full queue of one exporter blocks the application thread that wrote the log record, and delays the other log exporters. To avoid this, set `batch.backPressure.strategy` to `DROP` on the exporter that can be slow.
+
+Mule runtime doesn't log each dropped item. It counts them, and generates a `WARNING` log when a queue becomes full. See <<Backpressure Strategy>>.
+
+==== Tracing Levels and Log Levels per Exporter
+
+Each trace exporter decides which spans it exports with `level`, `levelOverrides.locations`, and `levelOverrides.components`. The exporter level can be more or less detailed than the tracing level of the application. Mule runtime creates a span if at least one exporter exports it, and each exporter receives only the spans that it keeps. An exporter that sets neither `level` nor overrides follows the tracing level of the application.
+
+Outbound `traceparent` headers, trace and span IDs in the log MDC, and the trace state follow the tracing level of the application, not the level of any exporter.
+
+Each log exporter can set its own minimum severity with `level`. An exporter that doesn't set `level` uses the value of `mule.openTelemetry.logging.exporter.level`. If the value of an exporter isn't valid, Mule runtime uses the global value and logs a warning.
+
+==== Diagnosing Exporters
+
+The `exportersState` operation of the Mule troubleshooting plugin shows, for each exporter, its name, whether it's enabled, its endpoint (with credentials redacted), its TLS settings, the number of rules, and its queue and level settings. It never shows header values or TLS passwords.
+
+For metrics exporters, the operation also shows how many batches the exporter dropped (`droppedBatches`) and how many exports failed (`failedExports`). Mule runtime also records the `mulesoft.runtime.otel.pipeline.exporter.queue.full_events` metric, with the `pipeline.name` attribute set to the exporter name, each time a metrics batch is dropped because the queue is full.
+
+When an export queue drops or delays data, Mule runtime generates the `OTEL_EXPORT_QUEUE_FULL` alert. See <<Backpressure Strategy>>.
+
+.Example of multiple exporters for logs
+[source,yaml]
+----
+mule:
+  openTelemetry:
+    logging:
+      exporter:
+        enabled: true
+        exporters:
+          - name: primary
+            type: GRPC
+            endpoint: https://collector-a.example.com:4317
+            level: INFO
+          - name: audit
+            type: GRPC
+            endpoint: https://collector-b.example.com:4317
+            level: WARN
+            batch:
+              backPressure:
+                strategy: DROP
+----
+
 == Advanced Features
 
 This section describes advanced features that are available for OpenTelemetry support in Mule runtime.
