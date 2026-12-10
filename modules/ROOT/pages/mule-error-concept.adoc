@@ -245,6 +245,50 @@ The only safe recovery action after a `VirtualMachineError` occurs is to restart
 
 For design patterns that help prevent these errors, see xref:tuning-app-design.adoc#avoid-recursive-flow-references[Avoid Recursive Flow References] and xref:streaming-about.adoc#consume-streams-promptly[Consume Streams Promptly].
 
+[[flow_back_pressure]]
+=== MULE:FLOW_BACK_PRESSURE and EVENTS_ACCUMULATED
+
+When Mule logs `MULE:FLOW_BACK_PRESSURE` with an `EVENTS_ACCUMULATED` message, a flow is receiving events faster than it can process them, causing its internal queue to fill up. The Mule back-pressure mechanism rejects new incoming events to protect the runtime from overload.
+
+This condition doesn't always mean that CPU or thread counts are exhausted. A common and overlooked cause is JVM memory saturation. When heap usage is high, the JVM triggers frequent or long garbage collection (GC) pauses, including full GC stop-the-world events, that stall event processing long enough for the queue to fill.
+
+==== Common Causes
+
+This table lists common causes of `MULE:FLOW_BACK_PRESSURE` errors:
+
+[%header,cols="1,2"]
+|===
+| Cause | Description
+
+| JVM memory saturation
+| Heap usage is too high, causing frequent GC cycles that slow down event processing. Watch for peak heap usage consistently above about 75%.
+
+| Full GC Stop-The-World events
+| Long GC pauses block all application threads, preventing the flow from draining its queue. CPU and thread metrics may appear normal during these pauses.
+
+| Slow event processing
+| Individual events take too long to process (slow integrations, large payloads, complex transformations), reducing throughput below the inbound event rate.
+
+| Insufficient worker capacity
+| The worker doesn't have enough vCores or memory to handle peak load, even if average utilization appears acceptable.
+|===
+
+==== Troubleshoot and Resolve the Error
+
+To identify the root cause of the back-pressure error, follow these steps:
+
+* Check GC logs for full GC events, long pause durations, and high collection frequency. In CloudHub and Runtime Fabric deployments, GC logs are available in the app logs.
+* Use Anypoint Monitoring to track heap usage over time. Sustained usage above about 75% of available heap is a warning sign.
+* Correlate `EVENTS_ACCUMULATED` log entries with GC pause timestamps to confirm that memory pressure is a contributing factor.
+* Review thread dumps taken during the event to verify whether threads are blocked waiting for GC rather than idle.
+
+To resolve `MULE:FLOW_BACK_PRESSURE` errors, take one or more of these actions:
+
+* Increase worker sizing by adding vCores or workers to give the runtime more memory and processing capacity. For CloudHub deployments, see xref:runtime-manager::cloudhub-architecture.adoc#cloudhub-workers[].
+* Reduce heap pressure and target peak heap usage below about 75% to leave room for GC cycles without impacting throughput. Review the app for large in-memory caches, unconsumed streams, or large payload accumulation.
+* Configure `maxConcurrency` on flows to control how many events are processed simultaneously and prevent overloading downstream systems. See xref:tuning-backpressure-maxconcurrency.adoc[].
+* Optimize flow processing to reduce per-event processing time by using streaming for large payloads, deferring heavy transformations, or offloading work to asynchronous scopes.
+
 == Custom Error Types
 
 To use custom error types, you need to define them either when mapping or when
