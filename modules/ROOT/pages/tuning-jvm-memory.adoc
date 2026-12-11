@@ -1,0 +1,190 @@
+= JVM Memory Configuration
+ifndef::env-site,env-github[]
+include::_attributes.adoc[]
+endif::[]
+
+Mule runtime engine (Mule) runs on the Java Virtual Machine (JVM) and uses more memory than the heap alone. Understanding the full JVM memory footprint helps you size infrastructure correctly and avoid `OutOfMemoryError` exceptions in production.
+
+This topic applies to self-managed deployments: on-premises servers, customer-hosted virtual machines (VMs) such as AWS EC2, and containerized environments such as Docker and Kubernetes. For CloudHub and Runtime Fabric deployments, MuleSoft manages JVM memory configuration.
+
+== JVM Memory Components
+
+The total JVM memory footprint for a Mule instance consists of four main areas.
+
+[%header,cols="1,2,2"]
+|===
+|Component |Description |Typical Size
+|Heap (`-Xms` / `-Xmx`) |Object allocation for Mule flows, payloads, and connectors |512 MB–8 GB+
+|Metaspace (`-XX:MaxMetaspaceSize`) |Class metadata for the JVM, deployed apps, and connectors |128 MB–512 MB
+|Thread stacks (`-Xss`) |One stack per thread, created by the Mule reactive execution engine based on concurrency |256 KB per thread
+|Native memory |JVM internals, non-blocking I/O (NIO) direct buffers, GC overhead, and just-in-time (JIT) compiled code cache |256 MB–512 MB
+|===
+
+To estimate the total memory your JVM process requires, use this formula:
+
+----
+Total JVM Memory ≈ Heap (Xmx) + Metaspace + (Xss × max threads) + Native Memory
+----
+
+Leave at least 20%–25% headroom above this total when setting physical RAM or container memory limits.
+
+== Recommended JVM Sizes
+
+The right JVM size depends on the number of deployed Mule apps, the complexity of flows, and expected concurrency. Use these values as a starting point and adjust them based on monitoring data.
+
+=== Single App
+
+This table lists recommended starting JVM memory values for a single Mule app based on workload.
+
+[%header,cols="1,1,1,2"]
+|===
+|Workload |Heap (Xmx) |RAM |Notes
+|Low (fewer than 100 requests per second, simple flows) |1 GB |4 GB |Lightweight integrations, simple transformations
+|Medium (100–500 requests per second) |2–4 GB |8 GB |Moderate DataWeave, multiple connectors
+|High (more than 500 requests per second, complex flows) |4–8 GB |16 GB+ |Heavy transformations, batch processing, large payloads
+|===
+
+=== Multiple Apps (App Density)
+
+When you deploy multiple Mule apps on the same runtime instance, each app adds to the Metaspace and thread pool. Using xref:shared-resources.adoc[] reduces Metaspace usage by sharing connector and library class-loading.
+
+For high-density deployments (five or more apps on a single Mule instance):
+
+* Increase `-XX:MaxMetaspaceSize` to at least 512 MB.
+* Monitor Metaspace usage with `jstat`. See <<Monitoring JVM Memory>>.
+* Use domains to consolidate HTTP listener configurations and shared connectors.
+
+=== CPU Recommendations
+
+The Mule reactive execution engine scales with available CPU cores.
+
+* Use at least 2 vCPUs for any production deployment.
+* For high-concurrency workloads, use 4–8 vCPUs.
+* Increase CPU before increasing heap for throughput-bound workloads.
+* Avoid CPU throttling in containers (such as setting Kubernetes CPU limits too low), which can increase GC pause times even when heap is sufficient.
+
+== Configure JVM Memory
+
+=== On-Premises Deployments
+
+For standalone Mule installations, configure JVM memory in `$MULE_HOME/conf/wrapper-custom.conf`. Settings in this file override the defaults in `wrapper.conf` and persist across Mule upgrades.
+
+Add these entries to `wrapper-custom.conf`:
+
+[source,conf]
+----
+# Heap size
+wrapper.java.additional.900=-Xms2g
+wrapper.java.additional.901=-Xmx4g
+
+# Metaspace
+wrapper.java.additional.902=-XX:MaxMetaspaceSize=512m
+
+# Thread stack size
+wrapper.java.additional.903=-Xss512k
+----
+
+The `wrapper.java.additional.{n}` index must be unique across all entries. Use high numbers (900 and above) in `wrapper-custom.conf` to avoid conflicts with entries already defined in `wrapper.conf`.
+
+WARNING: Don't edit `wrapper.conf` directly. MuleSoft updates can overwrite your changes. Always use `wrapper-custom.conf` for customizations.
+
+=== Containerized Deployments
+
+In Docker or Kubernetes, you can configure JVM memory with the `JAVA_OPTS` environment variable or a custom `wrapper-custom.conf` file.
+
+==== Set JAVA_OPTS
+
+Set `JAVA_OPTS` as an environment variable when you launch the container:
+
+[source,bash]
+----
+docker run -e JAVA_OPTS="-Xms2g -Xmx4g -XX:MaxMetaspaceSize=512m" MULE_IMAGE
+----
+
+In Kubernetes, set `JAVA_OPTS` in the deployment spec:
+
+[source,yaml]
+----
+env:
+  - name: JAVA_OPTS
+    value: "-Xms2g -Xmx4g -XX:MaxMetaspaceSize=512m"
+----
+
+==== Mount wrapper-custom.conf
+
+Mount a `wrapper-custom.conf` file into the container at `$MULE_HOME/conf/wrapper-custom.conf` with a Kubernetes ConfigMap or Docker volume. Settings in `wrapper-custom.conf` take precedence over `JAVA_OPTS` for properties managed by the Java Service Wrapper.
+
+==== Container Memory Limits
+
+Container memory limits (Kubernetes `resources.limits.memory` or Docker `--memory`) cap total process memory, not just heap. Size container limits to accommodate the full JVM footprint.
+
+For example, a Mule instance configured with `-Xmx4g` heap requires at least 5–6 GB of container memory to account for Metaspace, thread stacks, and native overhead:
+
+[source,yaml]
+----
+resources:
+  requests:
+    memory: "5Gi"
+    cpu: "2"
+  limits:
+    memory: "6Gi"
+    cpu: "4"
+----
+
+If the JVM exceeds the container memory limit, the container terminates without an `OutOfMemoryError` in the Mule logs.
+
+=== Configuration Precedence
+
+When multiple configuration methods are present, this order of precedence applies, from highest to lowest.
+
+. `wrapper-custom.conf` entries—highest precedence for wrapper-managed JVM arguments
+. `JAVA_OPTS` environment variable—appended to JVM arguments by the Mule startup script
+. `wrapper.conf` defaults—baseline values provided by the Mule distribution
+
+Container orchestration resource limits don't set JVM heap size. They define the OS-level memory ceiling for the entire process. Set JVM heap size explicitly with one of these methods, and make sure that container limits exceed the total JVM footprint.
+
+== Monitor JVM Memory
+
+After deployment, verify JVM memory usage before making further adjustments. Use `jstat` to monitor heap and GC activity:
+
+[source,bash]
+----
+jstat -gcutil PID 1000 10
+----
+
+Replace `PID` with the process ID of your Mule JVM process. The output columns relevant to memory are:
+
+* `S0` and `S1`—survivor space utilization
+* `E`—Eden space utilization
+* `O`—old generation (tenured heap) utilization
+* `M`—Metaspace utilization
+* `YGC` and `FGC`—young and full GC event counts
+
+=== Interpret Allocation Failure
+
+An `Allocation Failure` message in `jstat` or GC logs indicates that the Eden space filled up and triggered a minor GC cycle. This is normal GC behavior. Investigate further if you observe any of these signs:
+
+* Frequent full GC events with high `FGC` counts
+* Old generation (`O`) consistently above 80% between GC cycles
+* GC pause times increasing over time
+
+These patterns indicate heap pressure. Increase `-Xmx` incrementally by 25%–50% and monitor again before changing other settings.
+
+=== Common `OutOfMemoryError` Messages
+
+This table lists common `OutOfMemoryError` messages, their causes, and recommended resolutions.
+
+[%header,cols="1,2,2"]
+|===
+|Error |Cause |Resolution
+|`Java heap space` |The heap is exhausted, so objects can't be allocated. |Increase `-Xmx`. Check for memory leaks in custom code.
+|`Metaspace` |The class metadata area is full. |Increase `-XX:MaxMetaspaceSize`. Check for class-loader leaks after hot redeploys.
+|`Direct buffer memory` |NIO direct buffers are exhausted. |Increase `-XX:MaxDirectMemorySize`. Review connector buffer settings.
+|===
+
+== See Also
+
+* xref:tuning-monitoring.adoc[]
+* xref:shared-resources.adoc[]
+* xref:mule-troubleshooting-plugin.adoc[]
+* xref:mule-app-properties-system.adoc[]
