@@ -260,11 +260,11 @@ This table lists common causes of `MULE:FLOW_BACK_PRESSURE` errors:
 |===
 | Cause | Description
 
-| JVM memory saturation
-| Heap usage is too high, causing frequent GC cycles that slow down event processing. Watch for peak heap usage consistently above about 75%.
+| JVM memory pressure and GC pauses
+| High heap usage causes frequent GC cycles or Full GC Stop-The-World (STW) events that block all application threads, preventing the flow from draining its queue. CPU and thread metrics may appear normal during STW pauses.
 
-| Full GC Stop-The-World events
-| Long GC pauses block all application threads, preventing the flow from draining its queue. CPU and thread metrics may appear normal during these pauses.
+| Thread contention
+| Multiple threads competing for the same resources (locks, connections, or shared state) cause processing delays that reduce throughput below the inbound event rate.
 
 | Slow event processing
 | Individual events take too long to process (slow integrations, large payloads, complex transformations), reducing throughput below the inbound event rate.
@@ -278,15 +278,15 @@ This table lists common causes of `MULE:FLOW_BACK_PRESSURE` errors:
 To identify the root cause of the back-pressure error, follow these steps:
 
 * Check GC logs for full GC events, long pause durations, and high collection frequency. In CloudHub and Runtime Fabric deployments, GC logs are available in the app logs.
-* Use Anypoint Monitoring to track heap usage over time. Sustained usage above about 75% of available heap is a warning sign.
+* Use Anypoint Monitoring to track heap usage over time. Sustained high heap usage is a warning sign.
 * Correlate `EVENTS_ACCUMULATED` log entries with GC pause timestamps to confirm that memory pressure is a contributing factor.
 * Review thread dumps taken during the event to verify whether threads are blocked waiting for GC rather than idle.
 
 To resolve `MULE:FLOW_BACK_PRESSURE` errors, take one or more of these actions:
 
 * Increase worker sizing by adding vCores or workers to give the runtime more memory and processing capacity. For CloudHub deployments, see xref:runtime-manager::cloudhub-architecture.adoc#cloudhub-workers[].
-* Reduce heap pressure and target peak heap usage below about 75% to leave room for GC cycles without impacting throughput. Review the app for large in-memory caches, unconsumed streams, or large payload accumulation.
-* Configure `maxConcurrency` on flows to control how many events are processed simultaneously and prevent overloading downstream systems. See xref:tuning-backpressure-maxconcurrency.adoc[].
+* Reduce heap pressure to leave room for GC cycles without impacting throughput. Review the app for large in-memory caches, unconsumed streams, or large payload accumulation.
+* Configure `maxConcurrency` on the upstream flow that is generating back pressure to limit how many events it processes simultaneously and prevent overloading the downstream flow. See xref:tuning-backpressure-maxconcurrency.adoc[].
 * Optimize flow processing to reduce per-event processing time by using streaming for large payloads, deferring heavy transformations, or offloading work to asynchronous scopes.
 
 == Custom Error Types
