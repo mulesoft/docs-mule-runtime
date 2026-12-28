@@ -1,0 +1,148 @@
+= Post-Quantum Cryptography Support
+ifndef::env-site,env-github[]
+include::_attributes.adoc[]
+endif::[]
+:keywords: pqc, post-quantum, cryptography, tls, hybrid key exchange, ml-kem, security
+
+Post-quantum cryptography (PQC) protects encrypted communications against attacks from future quantum computers. Mule supports hybrid post-quantum key exchange for TLS 1.3 connections.
+
+* In a standalone Mule runtime, you enable it by configuring the TLS provider in your Java environment.
+* In CloudHub 2.0 and Anypoint Runtime Fabric, you enable it by setting the `enableHybridPqcTls` property to `true`.
+
+== About Hybrid Post-Quantum Key Exchange
+
+During a TLS handshake, the client and server agree on a shared secret that encrypts the connection. A sufficiently powerful quantum computer could break the classic key exchange algorithms that establish this secret, so an attacker could record traffic today and decrypt it in the future.
+
+Hybrid key exchange combines a classic elliptic-curve algorithm with a post-quantum algorithm (ML-KEM). The connection stays secure as long as at least one of the two algorithms remains unbroken.
+
+When you enable hybrid post-quantum key exchange, Mule offers these TLS named groups, in this order of preference:
+
+* `X25519MLKEM768`
+* `SecP256r1MLKEM768`
+* `SecP384r1MLKEM1024`
+
+If the remote system doesn't support any of the hybrid named groups, the connection uses a classic named group, such as `x25519`, `secp256r1`, or `secp384r1`. Mule doesn't offer post-quantum-only named groups, such as `mlkem768`.
+
+== Requirements
+
+Before you enable hybrid post-quantum key exchange, make sure that:
+
+* TLS 1.3 is enabled. Hybrid named groups apply only to TLS 1.3 connections. TLS 1.2 connections continue to use classic key exchange.
+* Mule doesn't run in FIPS security mode. For details, see <<limitations>>.
+* The remote system supports hybrid key exchange to use it. Otherwise, the connection uses a classic named group.
+
+== Enable Hybrid Post-Quantum TLS in a Standalone Mule Runtime
+
+To enable hybrid post-quantum key exchange in an on-premises Mule runtime, including runtimes managed from Runtime Manager (hybrid deployments), add the non-FIPS Bouncy Castle TLS provider, version 1.87 or later, to your Java environment if your JVM doesn't support hybrid key exchange yet.
+
+. Download the non-FIPS Bouncy Castle 1.87 JAR files from https://central.sonatype.com/namespace/org.bouncycastle[Maven Central]:
++
+----
+bcprov-jdk18on-1.87.jar
+bctls-jdk18on-1.87.jar
+bcutil-jdk18on-1.87.jar
+----
++
+. Copy the JAR files to the `${MULE_HOME}/lib/boot` folder.
+. Configure the security properties in the `java.security` file of your JDK. Replace the `SunJSSE` provider with the Bouncy Castle TLS provider, register `SunJSSE` in the first free provider position, and set the key manager algorithm:
++
+** For Java 17, edit `${JAVA_HOME}/conf/security/java.security`:
++
+----
+security.provider.4=org.bouncycastle.jsse.provider.BouncyCastleJsseProvider org.bouncycastle.jce.provider.BouncyCastleProvider
+security.provider.13=SunJSSE
+ssl.KeyManagerFactory.algorithm=PKIX
+----
++
+** For Java 8, edit `${JAVA_HOME}/jre/lib/security/java.security`:
++
+----
+security.provider.4=org.bouncycastle.jsse.provider.BouncyCastleJsseProvider org.bouncycastle.jce.provider.BouncyCastleProvider
+security.provider.10=com.sun.net.ssl.internal.ssl.Provider
+ssl.KeyManagerFactory.algorithm=PKIX
+----
++
+[NOTE]
+--
+The examples use the default `java.security` file of the Eclipse Temurin JDK: provider `4` for the Bouncy Castle TLS provider, and provider `13` (Java 17) or `10` (Java 8) for `SunJSSE`. Other JDK vendors can ship a `java.security` file with a different list of providers. If you use a JDK from another vendor, replace the entry that registers `SunJSSE` with the Bouncy Castle TLS provider, and register `SunJSSE` with the first free number after the last provider in the list.
+--
++
+. Enable TLS 1.3 in `${MULE_HOME}/conf/tls-default.conf`:
++
+----
+enabledProtocols=TLSv1.2,TLSv1.3
+----
++
+For more information about this file, see xref:tls-configuration.adoc[TLS Configuration].
+. Open your `wrapper.conf` file (located in `${MULE_HOME}/conf`) and add this property. Replace `<n>` with the next sequential number in your file:
++
+----
+wrapper.java.additional.<n>=-Dorg.bouncycastle.jsse.hostname_check_cn_fallback=true
+----
++
+. If you use Java 8, also add this property. Replace `<n+1>` with the number that follows `<n>`:
++
+----
+wrapper.java.additional.<n+1>=-Dorg.bouncycastle.jsse.client.assumeOriginalHostName=true
+----
++
+. Save your changes and restart Mule runtime.
+
+After the restart, TLS 1.3 connections offer the hybrid named groups. The Runtime Manager agent runs in the same JVM, so it also negotiates hybrid key exchange with the Anypoint control plane.
+
+To disable hybrid post-quantum key exchange in a standalone Mule runtime:
+
+. Remove the Bouncy Castle JAR files from the `${MULE_HOME}/lib/boot` folder.
+. Restore the original `java.security` file.
+. Remove the Bouncy Castle properties from the `wrapper.conf` file.
+. Restart Mule runtime.
+
+== Enable Hybrid Post-Quantum TLS in CloudHub 2.0 and Runtime Fabric
+
+To enable hybrid post-quantum key exchange for a Mule app deployed to CloudHub 2.0 or Runtime Fabric from Runtime Manager:
+
+. In Anypoint Platform, go to *Runtime Manager*.
+. Select the application to update.
+. On the side panel, select *Settings*.
+. Open the *Properties* tab.
+. Add the following property:
++
+** Key: `enableHybridPqcTls`
+** Value: `true`
+. Click *Apply Changes*.
+
+Mule restarts the application to apply the property.
+
+Alternatively, set the property as a JVM argument in the `CUSTOM_JVM_ARGS` environment variable:
+
+----
+-DenableHybridPqcTls=true
+----
+
+To disable hybrid post-quantum key exchange, remove the property or set its value to `false`, and then restart or redeploy the application.
+
+== Verify the Negotiated Key Exchange
+
+To confirm that a connection uses hybrid key exchange, use one of these methods:
+
+* Send an outbound HTTPS request from a Mule app to an endpoint that reports the negotiated key exchange, such as `+https://pq.cloudflareresearch.com/cdn-cgi/trace+`. The response includes `kex=X25519MLKEM768` when the connection uses hybrid key exchange.
+* Capture the TLS traffic with a tool such as Wireshark and inspect the handshake. The ClientHello message lists `X25519MLKEM768` (`0x11ec`) in the `supported_groups` extension, and the ServerHello message shows the selected named group in the `key_share` extension.
+
+[NOTE]
+====
+The `-Djavax.net.debug` property logs only handshakes run by the default JDK TLS provider. When hybrid post-quantum key exchange is enabled, it doesn't print TLS handshake details.
+====
+
+[[limitations]]
+== Limitations
+
+* Hybrid post-quantum key exchange isn't supported when Mule runs in FIPS security mode. Don't add the non-FIPS Bouncy Castle JAR files to a FIPS environment. For FIPS requirements, see xref:fips-140-2-compliance-support.adoc[FIPS 140-2 Compliance Support].
+* When you enable hybrid post-quantum key exchange, Mule uses a different TLS provider. Test your apps before enabling it in production, especially apps that rely on specific TLS cipher suites or on custom security providers.
+* In a standalone Mule runtime, the Bouncy Castle JAR files in the `lib/boot` folder are visible to all apps. If an app or connector bundles a different Bouncy Castle version, test it before enabling hybrid post-quantum key exchange in production.
+* The Bouncy Castle provider adds algorithms that the default JDK doesn't include. If an app uses one of these algorithms, disabling hybrid post-quantum key exchange later can break that app.
+* If the certificate of a backend server contains its host name only in the Common Name (CN) and not in the Subject Alternative Name (SAN) extension, host name verification succeeds only when the `org.bouncycastle.jsse.hostname_check_cn_fallback=true` property is set. CloudHub 2.0 and Runtime Fabric set this property automatically.
+
+== See Also
+
+* xref:tls-configuration.adoc[Configure TLS with Keystores and Truststores]
+* xref:securing.adoc[Security]
