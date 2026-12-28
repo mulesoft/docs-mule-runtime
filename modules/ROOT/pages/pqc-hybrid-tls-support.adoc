@@ -1,0 +1,129 @@
+= Post-Quantum Cryptography (PQC) Support
+ifndef::env-site,env-github[]
+include::_attributes.adoc[]
+endif::[]
+:keywords: pqc, post-quantum, tls, ml-kem, hybrid key exchange, security
+
+Mule runtime can negotiate TLS 1.3 connections that use post-quantum cryptography (PQC) hybrid key exchange. A hybrid key exchange combines a classic elliptic-curve algorithm with the ML-KEM post-quantum algorithm, so the connection stays secure even if one of the two algorithms is broken.
+
+Mule supports any TLS configuration that its Java environment provides, so PQC support comes from the underlying JVM. If your JVM doesn't support hybrid key exchange, you can enable it with the non-FIPS Bouncy Castle TLS provider (version 1.87 or later).
+
+PQC is enabled in the JVM, not in the Mule runtime, so you can use these steps with any supported Mule runtime version on Java 8 or Java 17.
+
+With PQC enabled, Mule offers these hybrid key exchange groups:
+
+* `X25519MLKEM768` (offered first)
+* `SecP256r1MLKEM768`
+* `SecP384r1MLKEM1024`
+
+If the peer doesn't support any of the hybrid groups, Mule falls back to the classic groups, such as `x25519`, `secp256r1`, and `secp384r1`.
+
+== Requirements
+
+* TLS 1.3 must be enabled. Hybrid key exchange groups apply only to TLS 1.3 connections. TLS 1.2 connections continue to use classic key exchange.
+* Mule must not run in FIPS security mode. See <<tips-and-limitations>>.
+* The other side of the connection must also support hybrid key exchange for the connection to use it. Otherwise, the connection falls back to a classic group.
+
+== Enable PQC in CloudHub 2.0 and Runtime Fabric
+
+PQC support is opt-in for non-FIPS Java 8 and Java 17 runtime images. To enable it, set the `enableHybridPqcTls` property to `true` in one of these ways:
+
+* As an application property in Runtime Manager:
++
+----
+enableHybridPqcTls=true
+----
++
+* As a JVM argument in the `CUSTOM_JVM_ARGS` environment variable:
++
+----
+-DenableHybridPqcTls=true
+----
+
+To disable PQC, remove the property or set it to `false`, and then restart or redeploy the application.
+
+== Enable PQC in a Standalone Mule Runtime
+
+These instructions show how to enable PQC hybrid key exchange in an on-premises Mule runtime, including runtimes managed from Runtime Manager (hybrid deployments).
+
+The examples in these steps use the Eclipse Temurin JDK. Other JDK vendors can ship a `java.security` file with a different list of security providers, so the provider numbers in your file might be different. Check your JDK's `java.security` file and adjust the numbers accordingly.
+
+. Download the non-FIPS Bouncy Castle 1.87 JAR files from https://central.sonatype.com/namespace/org.bouncycastle[Maven Central]:
++
+* `bcprov-jdk18on-1.87.jar`
+* `bctls-jdk18on-1.87.jar`
+* `bcutil-jdk18on-1.87.jar`
++
+. Copy the JAR files into the Mule runtime's `lib/boot` directory:
++
+----
+cp bcprov-jdk18on-1.87.jar bctls-jdk18on-1.87.jar bcutil-jdk18on-1.87.jar ${MULE_HOME}/lib/boot/
+----
++
+. Edit the `java.security` file of your JDK. Replace the `SunJSSE` entry (provider 4) with the Bouncy Castle TLS provider, add `SunJSSE` in the first free provider slot, and set the key manager algorithm to `PKIX`:
++
+** For Java 17, edit `${JAVA_HOME}/conf/security/java.security`:
++
+----
+security.provider.4=org.bouncycastle.jsse.provider.BouncyCastleJsseProvider org.bouncycastle.jce.provider.BouncyCastleProvider
+security.provider.13=SunJSSE
+ssl.KeyManagerFactory.algorithm=PKIX
+----
++
+** For Java 8, edit `${JAVA_HOME}/jre/lib/security/java.security`:
++
+----
+security.provider.4=org.bouncycastle.jsse.provider.BouncyCastleJsseProvider org.bouncycastle.jce.provider.BouncyCastleProvider
+security.provider.10=com.sun.net.ssl.internal.ssl.Provider
+ssl.KeyManagerFactory.algorithm=PKIX
+----
++
+[NOTE]
+The provider numbers in these examples (`4` for the Bouncy Castle TLS provider, and `13` for Java 17 or `10` for Java 8 for `SunJSSE`) match the default `java.security` file of Temurin. If you use a JDK from another vendor, the provider numbers can be different: replace the entry that registers `SunJSSE` with the Bouncy Castle TLS provider, and add `SunJSSE` with the first free number after the last provider in the list.
++
+. Enable TLS 1.3 in `${MULE_HOME}/conf/tls-default.conf` by including `TLSv1.3` in the enabled protocols:
++
+----
+enabledProtocols=TLSv1.2,TLSv1.3
+----
++
+For more information about this file, see xref:tls-configuration.adoc[TLS Configuration].
+. Add the Bouncy Castle properties to `${MULE_HOME}/conf/wrapper.conf`. Replace `<n>` with the next unused sequential number in your `wrapper.conf` file:
++
+----
+wrapper.java.additional.<n>=-Dorg.bouncycastle.jsse.hostname_check_cn_fallback=true
+----
++
+For Java 8, also add this property:
++
+----
+wrapper.java.additional.<n+1>=-Dorg.bouncycastle.jsse.client.assumeOriginalHostName=true
+----
++
+. Restart Mule runtime.
+
+After the restart, TLS 1.3 connections offer `X25519MLKEM768` first and fall back to the classic groups if the peer doesn't support it. The Runtime Manager agent runs in the same JVM, so it also negotiates hybrid key exchange with the Anypoint control plane.
+
+== Verify the Negotiated Key Exchange
+
+To confirm that a connection uses hybrid key exchange, use one of these methods:
+
+* Send an outbound HTTPS request from a Mule app to an endpoint that reports the negotiated key exchange, such as `+https://pq.cloudflareresearch.com/cdn-cgi/trace+`. The response includes `kex=X25519MLKEM768` when the connection uses hybrid key exchange.
+* Capture the TLS traffic with a tool such as Wireshark and inspect the handshake. The client hello lists `X25519MLKEM768` (`0x11ec`) in the `supported_groups` extension, and the server hello shows the selected group in the `key_share` extension.
+
+[NOTE]
+The `-Djavax.net.debug` property only logs handshakes run by the JDK's `SunJSSE` provider. After you enable the Bouncy Castle TLS provider, it doesn't print handshake details.
+
+[[tips-and-limitations]]
+== Tips and Limitations
+
+* PQC hybrid key exchange isn't available when Mule runs in FIPS security mode, because the Bouncy Castle FIPS libraries don't support hybrid key exchange yet. Don't add the non-FIPS Bouncy Castle JARs to a FIPS environment.
+* The Bouncy Castle JARs in `lib/boot` are visible to all applications. If an application or connector bundles a different Bouncy Castle version, test it before enabling PQC in production.
+* The Bouncy Castle provider adds algorithms that the default JDK doesn't include. If an application starts using one of these algorithms, disabling PQC later can break that application.
+* If a backend server certificate carries its host name only in the CN and not in the Subject Alternative Name (SAN) extension, the `org.bouncycastle.jsse.hostname_check_cn_fallback=true` property is required for host name verification to succeed.
+* Pure post-quantum groups, such as `mlkem768`, aren't offered. Only hybrid and classic groups are used.
+* To disable PQC in a standalone Mule runtime, remove the Bouncy Castle JARs from `lib/boot`, restore the original `java.security` file, remove the Bouncy Castle properties from `wrapper.conf`, and restart Mule runtime.
+
+== See Also
+
+* xref:tls-configuration.adoc[TLS Configuration]
